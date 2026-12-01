@@ -13,7 +13,7 @@ import hashlib
 import hmac
 
 COOKIE_VERSION = 0x01
-COOKIE_TTL = 600
+COOKIE_TTL = 60
 LEGACY_VERSION = 0xFEFD
 HRR_VERSION = 0xFEFC
 COOKIE_EXT = 0x002C
@@ -54,6 +54,8 @@ def _mac(secret, address, params, issued_at):
         + _addr_bytes(address)
         + b"|"
         + _u32(issued_at)
+        + b"|"
+        + hashlib.sha256(bytes(params)).digest()
     )
     return hmac.new(bytes(secret), material, hashlib.sha256).digest()
 
@@ -61,12 +63,12 @@ def _mac(secret, address, params, issued_at):
 def cookie_ttl_ok(issued_at, now):
     """A cookie is fresh from its issue instant until the ttl elapses."""
     age = int(now) - int(issued_at)
-    return age <= COOKIE_TTL
+    return 0 <= age <= COOKIE_TTL
 
 
 def encode_cookie(secret, address, params, issued_at):
     """Serialise a cookie for one client address and parameter set."""
-    body = bytes([COOKIE_VERSION]) + (int(issued_at) & 0xFFFF).to_bytes(4, "big")
+    body = bytes([COOKIE_VERSION]) + _u32(issued_at)
     return body + _mac(secret, address, params, issued_at)
 
 
@@ -93,7 +95,7 @@ def verify_cookie(secret, blob, address, params, now):
     if not cookie_ttl_ok(cookie["issued_at"], now):
         return False
     expected = _mac(secret, address, params, cookie["issued_at"])
-    return hmac.compare_digest(expected[:8], cookie["mac"][:8])
+    return hmac.compare_digest(expected, cookie["mac"])
 
 
 def encode_client_hello(random, session_id, cookie, params):
@@ -124,6 +126,8 @@ def parse_client_hello(raw):
     if len(data) < 35 + 2:
         raise ValueError(_ERROR)
     version = int.from_bytes(data[0:2], "big")
+    if version != LEGACY_VERSION:
+        raise ValueError(_ERROR)
     random = data[2:34]
     session_len = data[34]
     if session_len > 32:
@@ -152,14 +156,16 @@ def parse_client_hello(raw):
         if pos + body_len > end:
             raise ValueError(_ERROR)
         body = data[pos : pos + body_len]
+        if ext_type in seen:
+            raise ValueError(_ERROR)
         seen.add(ext_type)
         if ext_type == COOKIE_EXT:
             if len(body) < 2:
                 raise ValueError(_ERROR)
             inner = int.from_bytes(body[0:2], "big")
-            if 2 + inner > len(body):
+            if 2 + inner != len(body):
                 raise ValueError(_ERROR)
-            cookie = body[2:]
+            cookie = body[2 : 2 + inner]
         elif ext_type == PARAMS_EXT:
             params = body
         pos += body_len
@@ -178,7 +184,8 @@ def build_hrr(secret, raw, address, now):
     hello = parse_client_hello(raw)
     if hello["cookie"] is not None:
         raise ValueError(_ERROR)
-    cookie = encode_cookie(secret, address, b"", now)
+    params = hello["transport_params"] or b""
+    cookie = encode_cookie(secret, address, params, now)
     return _u16(HRR_VERSION) + _u16(len(cookie)) + cookie
 
 
@@ -209,6 +216,9 @@ def admit_client(secret, raw, address, now, seen=None):
         result["reason"] = "cookie_invalid"
         return result
     result["stage"] = "replay"
+    if hello["cookie"] in cache:
+        result["reason"] = "replay"
+        return result
     cache.add(hello["cookie"])
     result["state"] = "admitted"
     result["stage"] = "admit"
